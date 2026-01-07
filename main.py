@@ -34,7 +34,8 @@ class RegistrationManager:
             self.domain = domain
             self.password = password
             
-            # 创建注册机器人
+            # 创建注册机器人（已集成pydoll的Cloudflare绕过功能）
+            logging.info("使用Selenium模式进行注册（已集成pydoll Cloudflare绕过）")
             self.bot = RegistrationBot(headless=not headless)  # 反转headless值
             
             # 尝试注册循环

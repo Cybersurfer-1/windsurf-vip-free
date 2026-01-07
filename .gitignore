@@ -1,3 +1,13 @@
+# Custom for Windsurf Auto Register
+chrome/userdata/
+chrome/temp/
+*.log
+*.png
+.env
+.vscode/
+.idea/
+*.bak
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

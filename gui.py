@@ -142,7 +142,7 @@ class RegistrationGUI:
         usage_frame = ttkb.Labelframe(self.main_frame, text="使用说明", padding=10)
         usage_frame.grid(row=6, column=0, columnspan=6, sticky="ew", pady=(0, 20))
         
-        usage_text = ttkb.Text(usage_frame, height=5, state="normal", wrap="word")
+        usage_text = ttkb.Text(usage_frame, height=6, state="normal", wrap="word")
         usage_text.insert("1.0",
             "1. 输入主邮箱用户名（默认：windsurf，请务必进行修改）\n"
             "2. 输入序号（1-999999）\n"

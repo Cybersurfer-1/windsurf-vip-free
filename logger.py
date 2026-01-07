@@ -11,10 +11,14 @@ class GUILogHandler(logging.Handler):
         self.text_widget = text_widget
         
     def emit(self, record):
-        msg = self.format(record)
-        # 使用GUI类的update_log方法更新日志
-        if hasattr(self.text_widget, 'update_log'):
-            self.text_widget.update_log(msg)
+        try:
+            msg = self.format(record)
+            # 使用GUI类的update_log方法更新日志
+            if hasattr(self.text_widget, 'update_log'):
+                self.text_widget.update_log(msg)
+        except Exception as e:
+            # 静默处理GUI日志错误，避免影响程序运行
+            pass
 
 def setup_logger(text_widget=None):
     """Setup logger with both file and GUI output"""
