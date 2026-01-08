@@ -26,6 +26,11 @@ class MailTmClient:
         timeout_seconds: float = 20,
     ) -> None:
         self._session = session or requests.Session()
+        # Avoid inheriting broken system proxy env vars (common on Windows/CI)
+        try:
+            self._session.trust_env = False
+        except Exception:
+            pass
         self._base_url = base_url.rstrip("/")
         self._timeout = timeout_seconds
         self._ua = user_agent or (

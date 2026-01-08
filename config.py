@@ -3,11 +3,23 @@ Configuration module for the Windsurf account registration program
 """
 import os
 import logging
-import tkinter as tk
-from tkinter import ttk
-import ttkbootstrap as ttk
-from ttkbootstrap.constants import *
-import ctypes
+try:
+    import tkinter as tk
+    from tkinter import ttk
+except Exception:
+    tk = None
+    ttk = None
+
+try:
+    import ttkbootstrap as ttk
+    from ttkbootstrap.constants import *
+except Exception:
+    ttk = None
+
+try:
+    import ctypes
+except Exception:
+    ctypes = None
 
 # GUI settings
 WINDOW_TITLE = "Windsurf账号注册工具（无限使用pro用户功能）"
@@ -32,6 +44,24 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 # Chrome settings - 自动检测系统Chrome或使用便携版
 def find_chrome_executable():
     """自动查找系统中的Chrome浏览器"""
+    # Allow override for CI/Linux
+    env_bin = (os.environ.get("WINDSURF_CHROME_BINARY") or os.environ.get("CHROME_BIN") or "").strip()
+    if env_bin:
+        return env_bin
+
+    # Non-Windows: prefer common Chromium/Chrome locations
+    if os.name != "nt":
+        linux_candidates = [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ]
+        for path in linux_candidates:
+            if os.path.exists(path):
+                return path
+        return ""
+
     import winreg
     
     # 常见的Chrome安装路径
@@ -62,17 +92,48 @@ def find_chrome_executable():
 CHROME_EXECUTABLE = find_chrome_executable()
 CHROME_DRIVER = os.path.join(ROOT_DIR, "chrome", "chromedriver.exe")
 
+# URLs
+BASE_URL = "https://codeium.com"
+REGISTER_URL = f"{BASE_URL}/windsurf/signup"
+PROFILE_URL = f"{BASE_URL}/profile"
+ONBOARDING_NAME_URL = f"{BASE_URL}/onboarding/name"
+ONBOARDING_ABOUT_URL = f"{BASE_URL}/onboarding/about"
+ONBOARDING_SOURCE_URL = f"{BASE_URL}/onboarding/source"
+
+# Timeouts
+PAGE_LOAD_TIMEOUT = 60
+ELEMENT_WAIT_TIMEOUT = 20
+RETRY_INTERVAL = 2
+
+# Cloudflare/Turnstile settings
+CLOUDFLARE_TIMEOUT = 120
+CLOUDFLARE_RETRY_COUNT = 3
+CLOUDFLARE_CHECK_INTERVAL = 5
+ALLOW_HEADLESS_TURNSTILE_WAIT = True
+TURNSTILE_WAIT_TIMEOUT = 90
+
+# Email settings
+OTP_SENDER_CONTAINS = "Codeium"
+OTP_SUBJECT_CONTAINS = "verification"
+
+# Proxy settings
+PROXY_SERVER = ""  # e.g. "http://127.0.0.1:7890"
+
 # Chrome user data directory
 CHROME_USER_DATA_DIR = os.path.join(ROOT_DIR, "chrome", "userdata")
 CHROME_TEMP_DIR = os.path.join(ROOT_DIR, "chrome", "temp")
 
 # 确保目录存在
-os.makedirs(os.path.dirname(CHROME_EXECUTABLE), exist_ok=True)
+try:
+    if CHROME_EXECUTABLE:
+        os.makedirs(os.path.dirname(CHROME_EXECUTABLE), exist_ok=True)
+except Exception:
+    pass
 os.makedirs(CHROME_USER_DATA_DIR, exist_ok=True)
 os.makedirs(CHROME_TEMP_DIR, exist_ok=True)
 
 # 检查必要文件
-if not os.path.exists(CHROME_EXECUTABLE):
+if CHROME_EXECUTABLE and (not os.path.exists(CHROME_EXECUTABLE)):
     logging.error(f"Chrome可执行文件不存在: {CHROME_EXECUTABLE}")
 if not os.path.exists(CHROME_DRIVER):
     logging.error(f"ChromeDriver不存在: {CHROME_DRIVER}")
@@ -102,3 +163,8 @@ LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 CLOUDFLARE_TIMEOUT = 120
 CLOUDFLARE_RETRY_COUNT = 3
 CLOUDFLARE_CHECK_INTERVAL = 2
+
+# Proxy settings
+HTTP_PROXY = os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")
+HTTPS_PROXY = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+PROXY_SERVER = os.environ.get("WINDSURF_PROXY")  # 专门为 Windsurf 设置的代理

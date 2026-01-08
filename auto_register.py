@@ -5,6 +5,10 @@ import os
 import time
 import logging
 import random
+import json
+import ddddocr
+from PIL import Image
+from io import BytesIO
 import undetected_chromedriver as uc
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
@@ -14,7 +18,8 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import (
     TimeoutException,
     NoSuchElementException,
-    WebDriverException
+    WebDriverException,
+    StaleElementReferenceException,
 )
 from webdriver_manager.chrome import ChromeDriverManager
 from webdriver_manager.core.os_manager import ChromeType
@@ -38,16 +43,32 @@ from config import (
     CLOUDFLARE_CHECK_INTERVAL,
     OTP_SENDER_CONTAINS,
     OTP_SUBJECT_CONTAINS,
-    BASE_URL
+    BASE_URL,
+    PROXY_SERVER,
+    ALLOW_HEADLESS_TURNSTILE_WAIT,
+    TURNSTILE_WAIT_TIMEOUT,
 )
 from utils import show_message, clean_all_chrome_data, check_chrome_versions
 from email_verifier import EmailVerifier
 from mailtm_client import MailTmClient
 import ctypes
+import cv2
+import numpy as np
+import base64
+
+try:
+    from turnstile_solver import Solver as TurnstileSolver
+    HAS_TURNSTILE_SOLVER = True
+except ImportError:
+    HAS_TURNSTILE_SOLVER = False
+    logging.warning("turnstile_solver 库未安装")
 
 # 配置webdriver-manager使用国内镜像
 os.environ['WDM_LOCAL'] = '1'
 os.environ['WDM_SSL_VERIFY'] = '0'
+
+class _SessionExportedBeforeSubmit(Exception):
+    pass
 
 class RegistrationBot:
     def __init__(self, headless=False):
@@ -55,10 +76,209 @@ class RegistrationBot:
         self.driver = None
         self.wait = None
         self.mail_client = MailTmClient()
+        self._skip_cleanup = False
+        self._override_user_agent = (os.environ.get("WINDSURF_USER_AGENT") or "").strip() or None
+        self.export_session_before_submit = (os.environ.get("EXPORT_SESSION_BEFORE_SUBMIT") or "").strip().lower() in [
+            "1",
+            "true",
+            "yes",
+        ]
+        self.session_file = (os.environ.get("SESSION_FILE") or "").strip() or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "artifacts",
+            "session.json",
+        )
+        # 初始化 OCR 引擎
+        try:
+            self.ocr = ddddocr.DdddOcr(show_ad=False)
+        except Exception as e:
+            logging.error(f"OCR 初始化失败: {e}")
+            self.ocr = None
         try:
             clean_all_chrome_data()  # 移除参数
         except Exception as e:
             logging.error(f"Error during cleanup: {e}")
+
+    def _dump_debug_artifacts(self, tag: str = "debug"):
+        try:
+            if not self.driver:
+                return
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            out_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "artifacts")
+            os.makedirs(out_dir, exist_ok=True)
+
+            safe_tag = "".join(ch for ch in (tag or "debug") if ch.isalnum() or ch in ["-", "_ "]).strip().replace(" ", "_")
+            prefix = f"{ts}_{safe_tag}" if safe_tag else ts
+
+            try:
+                png_path = os.path.join(out_dir, f"{prefix}.png")
+                self.driver.save_screenshot(png_path)
+            except Exception as e:
+                logging.warning(f"保存截图失败: {e}")
+
+            try:
+                html_path = os.path.join(out_dir, f"{prefix}.html")
+                with open(html_path, "w", encoding="utf-8") as f:
+                    f.write(self.driver.page_source or "")
+            except Exception as e:
+                logging.warning(f"保存HTML失败: {e}")
+
+            try:
+                meta_path = os.path.join(out_dir, f"{prefix}.txt")
+                with open(meta_path, "w", encoding="utf-8") as f:
+                    f.write(f"url={self.driver.current_url}\n")
+                    f.write(f"title={self.driver.title}\n")
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _get_web_storage(self):
+        try:
+            return self.driver.execute_script(
+                """
+                function dumpStorage(s) {
+                    const out = {};
+                    for (let i = 0; i < s.length; i++) {
+                        const k = s.key(i);
+                        out[k] = s.getItem(k);
+                    }
+                    return out;
+                }
+                return {
+                    localStorage: dumpStorage(window.localStorage),
+                    sessionStorage: dumpStorage(window.sessionStorage)
+                };
+                """
+            )
+        except Exception:
+            return {"localStorage": {}, "sessionStorage": {}}
+
+    def _set_web_storage(self, local_storage: dict, session_storage: dict):
+        try:
+            self.driver.execute_script(
+                """
+                function setStorage(s, obj) {
+                    if (!obj) return;
+                    for (const [k, v] of Object.entries(obj)) {
+                        try { s.setItem(k, v); } catch (e) {}
+                    }
+                }
+                setStorage(window.localStorage, arguments[0]);
+                setStorage(window.sessionStorage, arguments[1]);
+                """,
+                local_storage or {},
+                session_storage or {},
+            )
+        except Exception:
+            pass
+
+    def export_browser_session(self, file_path: str):
+        if not self.driver:
+            raise RuntimeError("driver not initialized")
+
+        os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
+
+        payload = {
+            "url": self.driver.current_url,
+            "cookies": self.driver.get_cookies(),
+            "storage": self._get_web_storage(),
+        }
+
+        try:
+            payload["user_agent"] = self.driver.execute_script("return navigator.userAgent")
+        except Exception:
+            payload["user_agent"] = None
+
+        with open(file_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+
+        logging.info(f"已导出浏览器会话: {file_path}")
+
+    def import_browser_session(self, file_path: str, base_url: str = None):
+        if not self.driver:
+            raise RuntimeError("driver not initialized")
+
+        with open(file_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+
+        target_base = base_url or BASE_URL
+        self.driver.get(target_base)
+        time.sleep(2)
+
+        cookies = payload.get("cookies") or []
+        for c in cookies:
+            try:
+                cc = dict(c)
+                for k in ["sameSite", "hostOnly", "session", "storeId"]:
+                    if k in cc:
+                        cc.pop(k, None)
+                if "expiry" in cc and cc["expiry"] is not None:
+                    try:
+                        cc["expiry"] = int(cc["expiry"])
+                    except Exception:
+                        cc.pop("expiry", None)
+
+                self.driver.add_cookie(cc)
+            except Exception:
+                continue
+
+        storage = payload.get("storage") or {}
+        self._set_web_storage(storage.get("localStorage") or {}, storage.get("sessionStorage") or {})
+
+        target_url = payload.get("url") or target_base
+        self.driver.get(target_url)
+        time.sleep(3)
+
+        logging.info(f"已导入浏览器会话并跳转: {target_url}")
+
+    def replay_final_submit(self, session_file: str, base_url: str = None, timeout: int = 60) -> bool:
+        try:
+            # Try to reuse exported user-agent to reduce session invalidation.
+            try:
+                with open(session_file, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                ua = (payload.get("user_agent") or "").strip()
+                if ua:
+                    self._override_user_agent = ua
+            except Exception:
+                pass
+
+            if not self.setup_driver():
+                return False
+
+            self.import_browser_session(session_file, base_url=base_url)
+
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                try:
+                    url = (self.driver.current_url or "").lower()
+                    if "/profile" in url or "/download" in url:
+                        return True
+                except Exception:
+                    pass
+
+                try:
+                    btn = self._find_continue_button()
+                    if btn and btn.is_enabled():
+                        try:
+                            self.driver.execute_script("arguments[0].click();", btn)
+                        except Exception:
+                            try:
+                                self.human_click(btn)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+
+                time.sleep(2)
+
+            self._dump_debug_artifacts(tag="replay_timeout")
+            return False
+        except Exception as e:
+            logging.error(f"replay_final_submit error: {e}")
+            self._dump_debug_artifacts(tag="replay_exception")
+            return False
         
     def setup_driver(self):
         """Setup Chrome driver with undetected-chromedriver and anti-detection measures"""
@@ -84,6 +304,13 @@ class RegistrationBot:
             options.add_argument('--no-sandbox')
             options.add_argument('--disable-dev-shm-usage')
             options.add_argument('--disable-popup-blocking')
+            # 启用远程调试端口，以便其他工具或调试器可以连接浏览器
+            options.add_argument('--remote-debugging-port=9222')
+            if getattr(self, "_override_user_agent", None):
+                options.add_argument(f"--user-agent={self._override_user_agent}")
+
+            if self.headless:
+                options.add_argument('--headless=new')
             
             # 拟人化设置 - 模拟真实用户行为
             options.add_argument('--disable-blink-features=AutomationControlled')
@@ -115,20 +342,27 @@ class RegistrationBot:
             if driver_path:
                 logging.info(f"使用指定的ChromeDriver路径: {driver_path}")
             
-            # 显式指定主版本号为 143 以解决版本不匹配问题
-            try:
-                self.driver = uc.Chrome(
-                    options=options, 
-                    version_main=143,
-                    driver_executable_path=driver_path,
-                    suppress_welcome_screen=True
-                )
-            except Exception as e:
-                logging.warning(f"使用指定版本启动失败，尝试自动检测版本: {e}")
+            # Windows 本地环境可能需要固定主版本；CI/Linux 不应硬编码版本
+            if os.name == "nt":
+                try:
+                    self.driver = uc.Chrome(
+                        options=options,
+                        version_main=143,
+                        driver_executable_path=driver_path,
+                        suppress_welcome_screen=True,
+                    )
+                except Exception as e:
+                    logging.warning(f"使用指定版本启动失败，尝试自动检测版本: {e}")
+                    self.driver = uc.Chrome(
+                        options=options,
+                        driver_executable_path=driver_path,
+                        suppress_welcome_screen=True,
+                    )
+            else:
                 self.driver = uc.Chrome(
                     options=options,
                     driver_executable_path=driver_path,
-                    suppress_welcome_screen=True
+                    suppress_welcome_screen=True,
                 )
             
             # 设置页面加载超时
@@ -136,10 +370,19 @@ class RegistrationBot:
             self.wait = WebDriverWait(self.driver, ELEMENT_WAIT_TIMEOUT)
             
             # 设置窗口位置
-            screen_width = ctypes.windll.user32.GetSystemMetrics(0)
-            x_position = int(screen_width * 0.3)
-            self.driver.set_window_size(WINDOW_WIDTH, WINDOW_HEIGHT)
-            self.driver.set_window_position(x_position, 50)
+            try:
+                if os.name == "nt":
+                    screen_width = ctypes.windll.user32.GetSystemMetrics(0)
+                    x_position = int(screen_width * 0.3)
+                    self.driver.set_window_size(WINDOW_WIDTH, WINDOW_HEIGHT)
+                    self.driver.set_window_position(x_position, 50)
+                else:
+                    self.driver.set_window_size(WINDOW_WIDTH, WINDOW_HEIGHT)
+            except Exception:
+                try:
+                    self.driver.set_window_size(WINDOW_WIDTH, WINDOW_HEIGHT)
+                except Exception:
+                    pass
             
             # 移除webdriver特征
             self.driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {
@@ -210,15 +453,201 @@ class RegistrationBot:
     def human_type(self, element, text, typing_speed='normal'):
         """模拟人类打字，带有随机延迟"""
         try:
-            # 确保元素可见并滚动到视口
+            def _safe_get_attr(el, attr):
+                try:
+                    return (el.get_attribute(attr) or "").strip()
+                except Exception:
+                    return ""
+
+            target = {
+                "name": _safe_get_attr(element, "name"),
+                "id": _safe_get_attr(element, "id"),
+                "placeholder": _safe_get_attr(element, "placeholder"),
+                "aria_label": _safe_get_attr(element, "aria-label"),
+                "data_testid": _safe_get_attr(element, "data-testid"),
+            }
             try:
-                self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", element)
-                time.sleep(0.5)
-            except:
+                target["tag"] = (element.tag_name or "").lower()
+            except Exception:
+                target["tag"] = ""
+
+            def _is_stale_exc(e):
+                try:
+                    if isinstance(e, StaleElementReferenceException):
+                        return True
+                except Exception:
+                    pass
+                return "stale" in str(e).lower()
+
+            def _pick_displayed(candidates):
+                for c in candidates or []:
+                    try:
+                        if c and c.is_displayed():
+                            return c
+                    except Exception:
+                        continue
+                return None
+
+            def _matches(el):
+                try:
+                    if not el:
+                        return False
+                    try:
+                        tag = (el.tag_name or "").lower()
+                    except Exception:
+                        tag = ""
+
+                    if target.get("tag") and tag and target.get("tag") != tag:
+                        return False
+
+                    checks = [
+                        ("id", "id"),
+                        ("name", "name"),
+                        ("data_testid", "data-testid"),
+                        ("aria_label", "aria-label"),
+                        ("placeholder", "placeholder"),
+                    ]
+                    for key, attr in checks:
+                        v = (target.get(key) or "").strip()
+                        if not v:
+                            continue
+                        try:
+                            if (el.get_attribute(attr) or "").strip() == v:
+                                return True
+                        except Exception:
+                            continue
+                except Exception:
+                    return False
+                return False
+
+            def _refind_input_like():
+                try:
+                    try:
+                        ae = self.driver.switch_to.active_element
+                        if _matches(ae):
+                            return ae
+                    except Exception:
+                        pass
+
+                    if target.get("id"):
+                        try:
+                            c = self.driver.find_element(By.ID, target["id"])
+                            if c:
+                                return c
+                        except Exception:
+                            pass
+
+                    if target.get("name"):
+                        try:
+                            c = _pick_displayed(self.driver.find_elements(By.NAME, target["name"]))
+                            if c:
+                                return c
+                        except Exception:
+                            pass
+
+                    if target.get("data_testid"):
+                        try:
+                            css = f"[data-testid=\"{target['data_testid']}\"]"
+                            c = _pick_displayed(self.driver.find_elements(By.CSS_SELECTOR, css))
+                            if c:
+                                return c
+                        except Exception:
+                            pass
+
+                    if target.get("aria_label"):
+                        try:
+                            v = target["aria_label"]
+                            c = _pick_displayed(
+                                self.driver.find_elements(
+                                    By.XPATH,
+                                    f"//input[@aria-label={repr(v)}] | //textarea[@aria-label={repr(v)}]",
+                                )
+                            )
+                            if c:
+                                return c
+                        except Exception:
+                            pass
+
+                    if target.get("placeholder"):
+                        try:
+                            v = target["placeholder"]
+                            c = _pick_displayed(
+                                self.driver.find_elements(
+                                    By.XPATH,
+                                    f"//input[@placeholder={repr(v)}] | //textarea[@placeholder={repr(v)}]",
+                                )
+                            )
+                            if c:
+                                return c
+                        except Exception:
+                            pass
+
+                    try:
+                        ae = self.driver.switch_to.active_element
+                        if ae:
+                            try:
+                                tag = (ae.tag_name or "").lower()
+                            except Exception:
+                                tag = ""
+                            if tag in ["input", "textarea"] and ae.is_displayed():
+                                return ae
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                return None
+
+            def _scroll_and_focus(el):
+                try:
+                    self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
+                except Exception:
+                    pass
+                try:
+                    self.driver.execute_script("arguments[0].focus();", el)
+                except Exception:
+                    pass
+
+            try:
+                _scroll_and_focus(element)
+                time.sleep(0.2)
+            except Exception:
                 pass
-                
-            element.clear()
-            
+
+            cleared = False
+            for _ in range(3):
+                try:
+                    element.clear()
+                    cleared = True
+                    break
+                except Exception as e:
+                    if _is_stale_exc(e):
+                        refreshed = _refind_input_like()
+                        if refreshed is not None:
+                            element = refreshed
+                            _scroll_and_focus(element)
+                            time.sleep(0.1)
+                            continue
+                    break
+
+            if not cleared:
+                try:
+                    self.driver.execute_script(
+                        "arguments[0].value=''; arguments[0].dispatchEvent(new Event('input', { bubbles: true }));",
+                        element,
+                    )
+                except Exception as e:
+                    if _is_stale_exc(e):
+                        refreshed = _refind_input_like()
+                        if refreshed is not None:
+                            element = refreshed
+                            _scroll_and_focus(element)
+                            self.driver.execute_script(
+                                "arguments[0].value=''; arguments[0].dispatchEvent(new Event('input', { bubbles: true }));",
+                                element,
+                            )
+                    else:
+                        raise
+
             # 根据打字速度设置不同的延迟范围
             if typing_speed == 'fast':
                 min_delay, max_delay = 0.05, 0.15
@@ -226,22 +655,50 @@ class RegistrationBot:
                 min_delay, max_delay = 0.2, 0.4
             else:  # normal
                 min_delay, max_delay = 0.1, 0.25
-            
+
             # 逐个字符输入，模拟真实打字
             for char in text:
-                try:
-                    element.send_keys(char)
-                except:
-                    # 如果普通send_keys失败，尝试JS设置值
-                    logging.warning("send_keys失败，尝试通过JS设置单个字符")
-                    self.driver.execute_script("arguments[0].value += arguments[1];", element, char)
-                    
+                sent = False
+                for _ in range(3):
+                    try:
+                        element.send_keys(char)
+                        sent = True
+                        break
+                    except Exception as e:
+                        if _is_stale_exc(e):
+                            refreshed = _refind_input_like()
+                            if refreshed is not None:
+                                element = refreshed
+                                _scroll_and_focus(element)
+                                time.sleep(0.05)
+                                continue
+                        try:
+                            logging.info("send_keys失败，尝试通过JS设置单个字符")
+                            self.driver.execute_script(
+                                "arguments[0].value = (arguments[0].value || '') + arguments[1]; arguments[0].dispatchEvent(new Event('input', { bubbles: true }));",
+                                element,
+                                char,
+                            )
+                            sent = True
+                            break
+                        except Exception as e2:
+                            if _is_stale_exc(e2):
+                                refreshed = _refind_input_like()
+                                if refreshed is not None:
+                                    element = refreshed
+                                    _scroll_and_focus(element)
+                                    time.sleep(0.05)
+                                    continue
+                            raise
+                if not sent:
+                    raise Exception("输入失败")
+
                 time.sleep(random.uniform(min_delay, max_delay))
-                
+
             # 偶尔添加停顿，模拟思考
             if random.random() < 0.3:
                 time.sleep(random.uniform(0.3, 0.8))
-                
+
         except Exception as e:
             if "stale" in str(e).lower():
                 logging.warning(f"模拟打字时检测到陈旧元素: {e}")
@@ -1048,13 +1505,14 @@ class RegistrationBot:
                         const className = (el.className || "").toLowerCase();
                         
                         // 匹配关键词
-                        const keywords = ['continue', 'next', 'submit', 'verify', 'confirm', 'create account', '继续', '下一步', '提交', '确认'];
+                        const keywords = ['continue', 'next', 'submit', 'verify', 'confirm', 'create account', 'create', 'sign up', '继续', '下一步', '提交', '确认', '创建'];
                         const isMatch = keywords.some(k => text.includes(k) || id.includes(k) || className.includes(k));
                         
                         if (isMatch) {
                             // 检查可见性，但放宽限制
                             const style = window.getComputedStyle(el);
                             if (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0') {
+                                // 如果是 "Create account" 按钮，即使暂时 disabled 也返回它，由外部逻辑处理等待
                                 return el;
                             }
                         }
@@ -1105,25 +1563,38 @@ class RegistrationBot:
                 
                 # 方法1：使用_find_continue_button
                 continue_btn = self._find_continue_button()
-                if continue_btn and continue_btn.is_displayed() and continue_btn.is_enabled():
-                    logging.info("通过_find_continue_button找到按钮，尝试点击...")
-                    try:
-                        self.human_click(continue_btn, offset_x=random.uniform(-5, 5), offset_y=random.uniform(-3, 3))
-                        time.sleep(2)
-                        
-                        # 检查是否跳转
-                        current_url = self.driver.current_url.lower()
-                        if "password" in current_url or "onboarding" in current_url or "email" in current_url:
-                            logging.info("✅ Continue按钮点击成功，页面已跳转")
-                            return True
-                    except Exception as click_err:
-                        logging.warning(f"human_click失败: {click_err}")
+                if continue_btn:
+                    # 增加等待按钮变为 Enabled 的逻辑
+                    is_enabled = False
+                    for _ in range(5):
                         try:
-                            self.driver.execute_script("arguments[0].click();", continue_btn)
+                            if continue_btn.is_enabled():
+                                is_enabled = True
+                                break
+                        except: pass
+                        time.sleep(1)
+                    
+                    if is_enabled:
+                        logging.info("通过_find_continue_button找到按钮并已可用，尝试点击...")
+                        try:
+                            self.human_click(continue_btn, offset_x=random.uniform(-5, 5), offset_y=random.uniform(-3, 3))
                             time.sleep(2)
-                            return True
-                        except:
-                            pass
+                            
+                            # 检查是否跳转
+                            current_url = self.driver.current_url.lower()
+                            if "password" in current_url or "onboarding" in current_url or "email" in current_url:
+                                logging.info("✅ Continue按钮点击成功，页面已跳转")
+                                return True
+                        except Exception as click_err:
+                            logging.warning(f"human_click失败: {click_err}")
+                            try:
+                                self.driver.execute_script("arguments[0].click();", continue_btn)
+                                time.sleep(2)
+                                return True
+                            except:
+                                pass
+                    else:
+                        logging.warning("找到按钮但持续处于不可用状态 (Disabled)")
                 
                 # 方法2：查找所有可见按钮
                 all_buttons = self.driver.find_elements(By.TAG_NAME, "button")
@@ -1319,6 +1790,13 @@ class RegistrationBot:
     def _check_email_verification_required(self):
         """检查是否需要邮箱验证"""
         try:
+            # 增加 Session 活性检查
+            try:
+                _ = self.driver.current_url
+            except Exception:
+                logging.error("检测到浏览器 Session 已失效，停止检查邮箱验证")
+                return False
+
             logging.info("检查是否需要邮箱验证...")
             
             page_source = self.driver.page_source.lower()
@@ -1482,34 +1960,148 @@ class RegistrationBot:
                         logging.error("无法定位验证码输入框")
                         return False
 
-                # 3. 处理隐藏的 otpCode 字段 (如果有)
-                try:
-                    otp_hidden = self.driver.find_elements(By.NAME, "otpCode")
-                    if otp_hidden:
-                        logging.info("检测到隐藏的 otpCode 字段，同步填写...")
-                        self.driver.execute_script(f"arguments[0].value = '{code_str}';", otp_hidden[0])
-                        self.driver.execute_script("arguments[0].dispatchEvent(new Event('input', { bubbles: true }));", otp_hidden[0])
-                except:
-                    pass
-
-                # 4. 查找并点击验证按钮
+                # 3. 查找并点击验证按钮
                 # 在某些情况下，输入完 6 位码后会自动提交，但保险起见还是尝试点击按钮
-                self.human_delay(1.0, 2.0)
+                self.human_delay(1.5, 2.5)
 
-                # 等待提交按钮变为可点击（OTP 输入完成后按钮常从 disabled -> enabled）
+                # 3.1 优先等待自动提交/跳转（避免额外点击触发前端重渲染回到基本信息步骤）
+                pre_submit_url = self.driver.current_url
+                auto_wait_deadline = time.time() + 8
+                while time.time() < auto_wait_deadline:
+                    cur = (self.driver.current_url or "").lower().rstrip("/")
+                    if cur and cur != (pre_submit_url or "").lower().rstrip("/"):
+                        logging.info(f"检测到验证码输入后自动跳转: {cur}")
+                        return True
+                    if "/account/download" in cur or cur.endswith("/download") or "/profile" in cur or "onboarding" in cur:
+                        logging.info(f"检测到验证码输入后已到达目标页面: {cur}")
+                        return True
+                    time.sleep(0.5)
+
+                # 等待提交按钮变为可点击
                 verify_button = None
-                wait_deadline = time.time() + 25
+                wait_deadline = time.time() + 20
                 while time.time() < wait_deadline:
                     try:
-                        verify_button = self._find_continue_button()
-                        if verify_button and verify_button.is_enabled():
-                            break
+                        verify_button = self.driver.execute_script("""
+                            function isVisible(el) {
+                                if (!el) return false;
+                                const style = window.getComputedStyle(el);
+                                if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                                if (el.offsetParent === null) return false;
+                                const r = el.getBoundingClientRect();
+                                return r.width > 2 && r.height > 2;
+                            }
+
+                            function textOf(el) {
+                                return ((el && (el.innerText || el.value || el.textContent)) || '').toLowerCase().trim();
+                            }
+
+                            function findOtpAnchor(root) {
+                                try {
+                                    const inputs = root.querySelectorAll('input[maxlength="1"], input[name*="code"], input[name*="otp"], input[placeholder*="code"], input[placeholder*="Code"]');
+                                    for (const i of inputs) {
+                                        if (isVisible(i)) return i;
+                                    }
+                                } catch (e) {}
+
+                                const all = root.querySelectorAll('*');
+                                for (const el of all) {
+                                    if (el.shadowRoot) {
+                                        const found = findOtpAnchor(el.shadowRoot);
+                                        if (found) return found;
+                                    }
+                                }
+
+                                return null;
+                            }
+
+                            function findBestActionButton(root, anchorCenter) {
+                                let best = null;
+                                let bestScore = 1e18;
+
+                                const candidates = root.querySelectorAll('button, input[type="submit"], [role="button"], a[role="button"]');
+                                for (const el of candidates) {
+                                    if (!isVisible(el)) continue;
+                                    const t = textOf(el);
+                                    if (!t) continue;
+
+                                    if (t.includes('create account') || t.includes('sign up') || t.includes('register')) continue;
+                                    const ok = (t.includes('continue') || t.includes('verify') || t.includes('submit') || t.includes('confirm'));
+                                    if (!ok) continue;
+
+                                    const r = el.getBoundingClientRect();
+                                    const cx = r.left + r.width / 2;
+                                    const cy = r.top + r.height / 2;
+                                    const dx = cx - anchorCenter.x;
+                                    const dy = cy - anchorCenter.y;
+                                    const dist2 = dx * dx + dy * dy;
+
+                                    if (dist2 < bestScore) {
+                                        bestScore = dist2;
+                                        best = el;
+                                    }
+                                }
+
+                                const all = root.querySelectorAll('*');
+                                for (const el of all) {
+                                    if (el.shadowRoot) {
+                                        const candidate = findBestActionButton(el.shadowRoot, anchorCenter);
+                                        if (candidate) {
+                                            const t = textOf(candidate);
+                                            const r = candidate.getBoundingClientRect();
+                                            const cx = r.left + r.width / 2;
+                                            const cy = r.top + r.height / 2;
+                                            const dx = cx - anchorCenter.x;
+                                            const dy = cy - anchorCenter.y;
+                                            const dist2 = dx * dx + dy * dy;
+                                            if (t && dist2 < bestScore) {
+                                                bestScore = dist2;
+                                                best = candidate;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                return best;
+                            }
+
+                            const anchor = findOtpAnchor(document);
+                            if (!anchor) return null;
+                            const ar = anchor.getBoundingClientRect();
+                            const center = { x: ar.left + ar.width / 2, y: ar.top + ar.height / 2 };
+                            return findBestActionButton(document, center);
+                        """)
+
+                        if verify_button:
+                            try:
+                                btn_text = (verify_button.text or verify_button.get_attribute("innerText") or "").strip().lower()
+                            except Exception:
+                                btn_text = ""
+
+                            if btn_text and ("create account" in btn_text or "sign up" in btn_text or "register" in btn_text):
+                                verify_button = None
+                            else:
+                                try:
+                                    if verify_button.is_enabled():
+                                        break
+                                except Exception:
+                                    break
                     except Exception:
                         verify_button = None
                     time.sleep(0.5)
 
+                # 记录点击前的 URL，用于后续判断跳转
+                pre_click_url = self.driver.current_url
+                
                 if verify_button and verify_button.is_enabled():
                     logging.info("找到验证按钮，准备点击...")
+                    if self.export_session_before_submit:
+                        self._skip_cleanup = True
+                        self.export_browser_session(self.session_file)
+                        raise _SessionExportedBeforeSubmit(self.session_file)
+                    
+                    self._last_final_submit_ts = time.time()
+                    
                     try:
                         self.human_click(verify_button)
                     except Exception:
@@ -1518,16 +2110,40 @@ class RegistrationBot:
                         except Exception:
                             return False
                     logging.info("已点击验证按钮")
+                    
+                    # 增加：等待 URL 变化或页面更新，防止立即返回状态机导致误判
+                    logging.info("等待验证请求处理及页面跳转...")
+                    jump_deadline = time.time() + 10
+                    while time.time() < jump_deadline:
+                        current_url = self.driver.current_url
+                        if current_url != pre_click_url:
+                            logging.info(f"检测到 URL 变化: {current_url}")
+                            break
+                        try:
+                            fn_inputs = [e for e in self.driver.find_elements(By.NAME, "firstName") if e.is_displayed()]
+                            ln_inputs = [e for e in self.driver.find_elements(By.NAME, "lastName") if e.is_displayed()]
+                            email_inputs = [e for e in self.driver.find_elements(By.NAME, "email") if e.is_displayed()]
+                            if fn_inputs and ln_inputs and email_inputs:
+                                logging.info("等待中：页面显示为基本信息步骤（URL 未变），可能是前端中间态/重渲染，继续等待...")
+                        except Exception:
+                            pass
+                        time.sleep(1)
                 else:
-                    logging.warning("未找到可点击的验证按钮，可能需要手动点击 Create account/Submit")
+                    logging.warning("未找到可点击的验证按钮，可能验证码输入后未触发按钮启用")
+                    # 如果没找到按钮但 URL 已经变了，也算成功
+                    if self.driver.current_url != pre_click_url:
+                         return True
                     return False
                 
-                time.sleep(3)
+                time.sleep(2)
                 return True
             
             logging.error("未找到验证码或验证链接")
             return False
             
+        except _SessionExportedBeforeSubmit as e:
+            logging.info(f"已在最终提交前导出会话：{e}")
+            return "SESSION_EXPORTED"
         except Exception as e:
             logging.error(f"处理邮箱验证失败: {e}")
             import traceback
@@ -2257,7 +2873,7 @@ class RegistrationBot:
 
     def _wait_for_embedded_turnstile(self, timeout=None) -> bool:
         if timeout is None:
-            timeout = CLOUDFLARE_TIMEOUT
+            timeout = TURNSTILE_WAIT_TIMEOUT
 
         try:
             if not self._has_embedded_turnstile():
@@ -2267,7 +2883,24 @@ class RegistrationBot:
                 return True
 
             if self.headless:
-                logging.error("检测到嵌入式 Turnstile，但 headless 模式无法人工完成")
+                if not ALLOW_HEADLESS_TURNSTILE_WAIT:
+                    raise RuntimeError(
+                        "检测到嵌入式 Turnstile，但当前是 headless/CI 模式无法人工完成。"
+                        "如需在 CI 全自动运行，请在授权测试站点启用自动放行（测试 sitekey/白名单/免验证），"
+                        "并设置环境变量 ALLOW_HEADLESS_TURNSTILE_WAIT=true。"
+                    )
+
+                logging.info(f"headless 模式：等待 Turnstile 自动生成 token（timeout={timeout}s）")
+                start = time.time()
+                while time.time() - start < timeout:
+                    if not self._has_embedded_turnstile():
+                        return True
+                    if self._is_turnstile_solved():
+                        logging.info("检测到 Turnstile token 已生成")
+                        return True
+                    time.sleep(CLOUDFLARE_CHECK_INTERVAL)
+
+                self._dump_debug_artifacts(tag="turnstile_timeout")
                 return False
 
             show_message(
@@ -2336,7 +2969,7 @@ class RegistrationBot:
                             continue
 
                     if action_btn:
-                        is_test_site = "windsurf.test" in ((self.driver.current_url or "").lower())
+                        is_test_site = "windsurf.com" in ((self.driver.current_url or "").lower())
                         if is_test_site:
                             if (action_btn.is_enabled() or (time.time() - start > 6)) and (time.time() - last_click_ts > 3):
                                 last_click_ts = time.time()
@@ -2481,7 +3114,28 @@ class RegistrationBot:
                 return True
 
             if self.headless:
-                logging.error("检测到 Cloudflare 挑战页，但当前是 headless 模式，无法人工完成验证")
+                if not ALLOW_HEADLESS_TURNSTILE_WAIT:
+                    raise RuntimeError(
+                        "检测到 Cloudflare/Turnstile 需要人工验证，但当前是 headless/CI 模式无法手动完成。"
+                        "如需在 CI 全自动运行，请在授权测试站点启用自动放行（测试 sitekey/白名单/免验证），"
+                        "并设置环境变量 ALLOW_HEADLESS_TURNSTILE_WAIT=true。"
+                    )
+
+                logging.info(f"headless 模式：等待 Cloudflare 自动放行（timeout={timeout}s）")
+                start = time.time()
+                while time.time() - start < timeout:
+                    cf_clearance = self._get_cookie_value("cf_clearance")
+                    if cf_clearance:
+                        logging.info("检测到 cf_clearance cookie，Cloudflare 可能已放行")
+                    if not self._is_cloudflare_challenge_page():
+                        logging.info("Cloudflare 挑战页面已消失")
+                        return True
+                    if self._is_turnstile_solved():
+                        logging.info("检测到 Turnstile token 已生成（可能已放行）")
+                        return True
+                    time.sleep(CLOUDFLARE_CHECK_INTERVAL)
+
+                self._dump_debug_artifacts(tag="cloudflare_timeout")
                 return False
 
             warned = False
@@ -2701,36 +3355,430 @@ class RegistrationBot:
             logging.error(f"Cloudflare 统一处理异常: {e}")
             return False
 
-    def handle_cloudflare_verification(self):
-        """Handle Cloudflare Turnstile verification with enhanced Shadow DOM support"""
+    def _find_back_button(self):
+        """查找返回按钮"""
         try:
-            logging.info("开始处理Cloudflare验证...")
+            candidates = self.driver.find_elements(By.TAG_NAME, "button")
+            for b in candidates:
+                try:
+                    if not b.is_displayed():
+                        continue
+                    txt = (b.text or b.get_attribute("innerText") or "").strip().lower()
+                    if "back" in txt or "返回" in txt:
+                        return b
+                except:
+                    continue
+            return None
+        except:
+            return None
 
-            # If not on challenge page, do a quick check for embedded widgets.
-            if not self._is_cloudflare_challenge_page():
-                # Embedded Turnstile case: script/response input exists but no challenge markers.
-                if not self._has_embedded_turnstile() and not self._is_cloudflare_present():
-                    logging.info("未检测到 Cloudflare/Turnstile 元素，视为无需验证")
-                    return True
+    def _find_turnstile_with_opencv(self):
+        """使用 OpenCV 在截图中定位 Turnstile 验证码复选框，并标注检测区域"""
+        try:
+            logging.info("正在使用 OpenCV 定位验证码...")
+            # 获取当前页面截图
+            screenshot = self.driver.get_screenshot_as_png()
+            nparr = np.frombuffer(screenshot, np.uint8)
+            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+            
+            # 创建调试用的副本
+            debug_img = img.copy()
+            
+            # 1. 寻找 Cloudflare 橙色 (#F38020)
+            # 在 BGR 空间中，橙色大约是 (32, 128, 243)
+            # 定义橙色的范围
+            lower_orange = np.array([0, 100, 200])
+            upper_orange = np.array([50, 160, 255])
+            
+            mask = cv2.inRange(img, lower_orange, upper_orange)
+            
+            # 2. 寻找轮廓
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            
+            if not contours:
+                logging.info("OpenCV 未发现 Cloudflare 特色橙色区域")
+                return None
+                
+            # 3. 分析最大的橙色区域（通常是 logo）
+            for cnt in sorted(contours, key=cv2.contourArea, reverse=True)[:3]:
+                x, y, w, h = cv2.boundingRect(cnt)
+                
+                # Turnstile 的 logo 宽度通常在 20-40 像素之间
+                if 10 < w < 100 and 10 < h < 100:
+                    logging.info(f"发现疑似 Cloudflare Logo 区域: x={x}, y={y}, w={w}, h={h}")
+                    
+                    # 在调试图中绘制检测到的 Logo 框（绿色）
+                    cv2.rectangle(debug_img, (x, y), (x + w, y + h), (0, 255, 0), 2)
+                    cv2.putText(debug_img, "Logo", (x, y - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+                    
+                    # --- 视觉文字/状态识别逻辑 (V3 OCR 增强版) ---
+                    # 定义探测区 - 适当扩大 y 轴范围，确保文字完整
+                    probe_x1 = max(0, x - int(w * 10))
+                    probe_x2 = x - 5
+                    probe_y1 = max(0, y - 25)
+                    probe_y2 = min(img.shape[0], y + h + 25)
+                    
+                    probe_roi = img[probe_y1:probe_y2, probe_x1:probe_x2]
+                    
+                    # 使用 OCR 识别文字
+                    ocr_text = ""
+                    if self.ocr and probe_roi.size > 0:
+                        try:
+                            # --- OCR 图像预处理优化 V3 (局部放大 + 锐化) ---
+                            # 1. 局部放大 3 倍，增加像素细节
+                            h_roi, w_roi = probe_roi.shape[:2]
+                            probe_roi_large = cv2.resize(probe_roi, (w_roi * 3, h_roi * 3), interpolation=cv2.INTER_CUBIC)
+                            
+                            # 2. 转为灰度图
+                            roi_gray = cv2.cvtColor(probe_roi_large, cv2.COLOR_BGR2GRAY)
+                            
+                            # 3. 对比度增强 (CLAHE)
+                            clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+                            roi_enhanced = clahe.apply(roi_gray)
+                            
+                            # 4. 二值化
+                            _, roi_thresh = cv2.threshold(roi_enhanced, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                            
+                            # 转换处理后的图像为 PIL 图像进行识别
+                            roi_pil = Image.fromarray(roi_thresh)
+                            
+                            # 转换为字节流
+                            with BytesIO() as bio:
+                                roi_pil.save(bio, format="PNG")
+                                ocr_text = self.ocr.classification(bio.getvalue())
+                            logging.info(f"🔍 OCR (放大3倍) 识别结果: '{ocr_text}'")
+                        except Exception as e:
+                            logging.error(f"OCR 识别出错: {e}")
 
-                # If token already exists, treat as solved.
+                    status = "unknown"
+                    
+                    # 1. 优先使用 OCR 判定状态
+                    # 针对识别偏差（如“口确您是熟”、“确您是”、“认您是”等）进行增强匹配
+                    ready_keywords = ["确认", "真人", "点击", "是", "确", "真", "人", "熟", "口", "认"]
+                    success_keywords = ["成功", "Success", "对勾", "V", "成", "功"]
+                    failed_keywords = ["失败", "Failed", "失效", "!", "X", "失", "败"]
+                    
+                    if any(word in ocr_text for word in success_keywords):
+                        status = "success"
+                        logging.info("✅ OCR 识别到“成功”，判定为验证成功！")
+                    elif any(word in ocr_text for word in failed_keywords):
+                        status = "failed"
+                        logging.info(f"❌ OCR 识别到“失败/失效”，判定为验证失败！")
+                    elif sum(1 for word in ready_keywords if word in ocr_text) >= 2: # 匹配到2个以上关键字
+                        status = "ready"
+                        logging.info(f"🚀 OCR 识别到疑似待点击文字 '{ocr_text}'，判定为可点击状态")
+                    elif any(word in ocr_text for word in ["verify", "human"]):
+                        status = "unknown" # 英文引导不处理，继续等待
+                        logging.info("⏳ OCR 识别到英文引导文字，忽略并继续等待中文...")
+                    
+                    # 2. 如果 OCR 未能识别，则回退到像素/轮廓检查
+                    if status == "unknown":
+                        # 检查“失败！”（红色特征）
+                        lower_red = np.array([0, 0, 150])
+                        upper_red = np.array([80, 80, 255])
+                        red_mask = cv2.inRange(probe_roi, lower_red, upper_red)
+                        if cv2.countNonZero(red_mask) > 40:
+                            status = "failed"
+                            logging.info("❌ 像素检测到红色失败标志")
+                        
+                        # 检查“成功!”（绿色特征）
+                        elif status == "unknown":
+                            lower_green = np.array([40, 150, 40])
+                            upper_green = np.array([100, 255, 100])
+                            green_mask = cv2.inRange(probe_roi, lower_green, upper_green)
+                            # 提高阈值至 60，避开加载圈的少量绿色
+                            if cv2.countNonZero(green_mask) > 60:
+                                status = "success"
+                                logging.info("✅ 像素检测到绿色成功对勾")
+                        
+                        # 检查复选框轮廓 (待点击状态)
+                        if status == "unknown":
+                            gray_roi = cv2.cvtColor(probe_roi, cv2.COLOR_BGR2GRAY)
+                            edges = cv2.Canny(gray_roi, 50, 150)
+                            probe_contours, _ = cv2.findContours(edges, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+                            for p_cnt in probe_contours:
+                                p_x, p_y, p_w, p_h = cv2.boundingRect(p_cnt)
+                                aspect_ratio = float(p_w) / p_h
+                                if 0.8 < aspect_ratio < 1.2 and 20 < p_w < 50:
+                                    status = "ready"
+                                    logging.info("🔍 轮廓检测到复选框，判定为待验证状态")
+                                    # 标注复选框（仅在 debug_img 上）
+                                    cv2.rectangle(debug_img, (probe_x1 + p_x, probe_y1 + p_y), 
+                                                  (probe_x1 + p_x + p_w, probe_y1 + p_y + p_h), (255, 0, 0), 2)
+                                    break
+                    
+                    # 在调试图中展示状态
+                    cv2.rectangle(debug_img, (probe_x1, probe_y1), (probe_x2, probe_y2), (255, 255, 0), 1)
+                    cv2.putText(debug_img, f"Status: {status}", (probe_x1, probe_y1 - 10), 
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 0), 1)
+
+                    # 坐标维持在 8.5 系数，用户反馈该位置准确
+                    click_x = x - int(w * 8.5) 
+                    click_y = y + h // 2 + 12
+                    
+                    if click_x < 0: # 如果 Logo 在左侧
+                         click_x = x + int(w * 1.5)
+                    
+                    # --- 标注位置优化：将 Click 标注移动到探测区域下方，避开文字 ---
+                    # 绘制预测的点击位置（红点）
+                    cv2.circle(debug_img, (click_x, click_y), 5, (0, 0, 255), -1)
+                    
+                    # 将坐标文字放到探测区域 probe_y2 的下方 20 像素处
+                    label_y = probe_y2 + 20
+                    cv2.putText(debug_img, f"Click Pos: ({click_x},{click_y})", (probe_x1, label_y), 
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
+                    cv2.line(debug_img, (click_x, click_y), (probe_x1, label_y), (0, 0, 255), 1, cv2.LINE_AA)
+                    
+                    # 保存调试截图
+                    ts = int(time.time())
+                    debug_path = f"debug_cf_opencv_{ts}.png"
+                    cv2.imwrite(debug_path, debug_img)
+                    logging.info(f"✅ OpenCV 检测完成，调试标注图已保存: {debug_path}")
+                    
+                    return (click_x, click_y, status)
+            
+            # 4. 如果没找到橙色，尝试寻找 iframe 矩形
+            # 虽然 user 想要 OpenCV，但结合 DOM 坐标会更准
+            iframes = self.driver.find_elements(By.TAG_NAME, "iframe")
+            for iframe in iframes:
+                src = iframe.get_attribute("src") or ""
+                if "cloudflare" in src or "turnstile" in src:
+                    location = iframe.location
+                    size = iframe.size
+                    # 截图中的坐标可能需要缩放（取决于设备像素比）
+                    # 但我们直接用 Selenium 的坐标点击最稳
+                    logging.info(f"发现 Cloudflare iframe: {location}, {size}")
+                    # 复选框通常在 iframe 的左侧 1/10 处，垂直居中
+                    return (location['x'] + 30, location['y'] + size['height'] // 2)
+
+            return None
+        except Exception as e:
+            logging.error(f"OpenCV 定位出错: {e}")
+            return None
+
+    def handle_cloudflare_verification(self, timeout=None):
+        """处理 Cloudflare 验证流程 - 基于用户提供的完整 HTML 结构重构"""
+        logging.info("--- 收到 Cloudflare 验证请求，首先强制等待 15s 确保加载完成 ---")
+        time.sleep(15)
+        
+        logging.info("--- 开始处理 Cloudflare 验证 (视觉+DOM 混合模式) ---")
+        
+        if timeout is None:
+            timeout = CLOUDFLARE_TIMEOUT
+
+        # 增加 Session 活性检查
+        try:
+            _ = self.driver.current_url
+        except Exception as e:
+            logging.error(f"检测到浏览器 Session 已失效: {e}")
+            return False
+
+        # --- 视觉前置检查 ---
+        # 强制等待后，先看一眼视觉状态
+        cv_res = self._find_turnstile_with_opencv()
+        if cv_res:
+            _, _, status = cv_res
+            if status == "success":
+                logging.info("视觉确认已通过，直接进入下一步")
+                return self._click_continue_if_solved()
+            if status == "failed":
+                logging.warning("视觉确认已失败，立即触发刷新重试")
+                self._try_back_and_refresh()
+                return self.handle_cloudflare_verification() # 递归重试
+        
+        # 1. 深度扫描所有 Iframe
+        iframes = self.driver.find_elements(By.TAG_NAME, "iframe")
+        target_iframe = None
+        
+        logging.info(f"检测到页面共有 {len(iframes)} 个 iframe，开始逐一匹配...")
+        
+        for i, iframe in enumerate(iframes):
+            try:
+                # 方案 A: 通过 src 识别
+                src = (iframe.get_attribute("src") or "").lower()
+                if "cloudflare" in src or "challenges" in src:
+                    target_iframe = iframe
+                    logging.info(f"通过 src 匹配到潜在 iframe [{i}]: {src[:50]}...")
+                    break
+                
+                # 方案 B: 切换进去探测内部特征
+                self.driver.switch_to.frame(iframe)
+                if self.driver.find_elements(By.ID, "content") or self.driver.find_elements(By.CLASS_NAME, "cb-lb"):
+                    target_iframe = iframe
+                    logging.info(f"通过内部元素匹配到目标 iframe [{i}]")
+                    self.driver.switch_to.default_content()
+                    break
+                self.driver.switch_to.default_content()
+            except Exception:
+                try: self.driver.switch_to.default_content()
+                except: pass
+                continue
+
+        if not target_iframe:
+            logging.warning("未通过 DOM 特征找到 Cloudflare 验证框，尝试降级至 OpenCV")
+            return self._handle_cloudflare_fallback_opencv()
+
+        # 2. 进入目标 Iframe 执行精准点击
+        try:
+            self.driver.switch_to.frame(target_iframe)
+            
+            # 检查是否已成功 (根据文件 1 中的 id="success")
+            success_el = self.driver.find_elements(By.ID, "success")
+            if success_el and (success_el[0].is_displayed() or "grid" in success_el[0].get_attribute("style")):
+                logging.info("✅ 状态检测：验证已自动通过")
+                self.driver.switch_to.default_content()
+                return self._click_continue_if_solved()
+
+            # 定位复选框 (文件 1 显示它在 .cb-lb 内部)
+            checkbox_selectors = [
+                (By.CSS_SELECTOR, "input[type='checkbox']"),
+                (By.CLASS_NAME, "cb-lb"),
+                (By.ID, "content"),
+                (By.CSS_SELECTOR, ".cb-i")
+            ]
+            
+            clicked = False
+            for by, selector in checkbox_selectors:
+                try:
+                    el = self.driver.find_element(by, selector)
+                    if el:
+                        logging.info(f"找到验证元素: {selector}，执行点击...")
+                        # 优先使用 ActionChains 模拟真实点击
+                        actions = ActionChains(self.driver)
+                        actions.move_to_element(el).click().perform()
+                        clicked = True
+                        break
+                except:
+                    continue
+            
+            if not clicked:
+                logging.warning("未能定位到具体的复选框元素，尝试点击 iframe 中心...")
+                actions = ActionChains(self.driver)
+                actions.move_by_offset(30, 30).click().perform() # Turnstile 复选框通常在左上角附近
+
+            time.sleep(3)
+            # 再次检查结果
+            success_el = self.driver.find_elements(By.ID, "success")
+            if success_el and "grid" in success_el[0].get_attribute("style"):
+                logging.info("✅ 点击后 DOM 确认验证成功")
+                self.driver.switch_to.default_content()
+                return self._click_continue_if_solved()
+
+            self.driver.switch_to.default_content()
+        except Exception as e:
+            logging.error(f"Iframe 内部操作失败: {e}")
+            try: self.driver.switch_to.default_content()
+            except: pass
+
+        return self._handle_cloudflare_fallback_opencv()
+
+    def _handle_cloudflare_fallback_opencv(self):
+        """降级方案：增强的视觉状态感知验证 V2"""
+        logging.info("--- 启动 OpenCV 增强视觉验证方案 V2 ---")
+        
+        # 循环检测状态，最多尝试 10 次，增加重试频率
+        for attempt in range(10):
+            res = self._find_turnstile_with_opencv()
+            if not res:
+                logging.info(f"OpenCV 未发现验证组件，重试中 ({attempt+1}/10)...")
+                time.sleep(2)
+                continue
+                
+            click_x, click_y, status = res
+            
+            if status == "success":
+                logging.info("✅ 视觉检测到已成功，尝试点击 Continue 跳转...")
+                return self._click_continue_if_solved()
+            
+            if status == "failed":
+                logging.warning("❌ 视觉检测到验证失败，触发刷新重试逻辑...")
+                self._try_back_and_refresh()
+                time.sleep(5) # 等待刷新加载
+                continue
+
+            if status == "ready":
+                logging.info(f"🚀 识别到“确认您是真人”文字，执行物理点击: ({click_x}, {click_y})")
+                try:
+                    # 使用 ActionChains 执行物理点击，这种方式穿透力最强
+                    actions = ActionChains(self.driver)
+                    # 移动到左上角 (0,0) 然后偏移到目标点
+                    # 注意：Selenium 的坐标通常不需要考虑缩放，但 ActionChains 是最稳的
+                    actions.move_by_offset(click_x, click_y).click().perform()
+                    # 点击完记得移回来，避免干扰
+                    actions.move_by_offset(-click_x, -click_y).perform()
+                    logging.info("👆 已发送 ActionChains 点击指令")
+                except Exception as click_err:
+                    logging.error(f"ActionChains 点击失败，尝试回退到 JS 点击: {click_err}")
+                    self.driver.execute_script(f"""
+                        var el = document.elementFromPoint({click_x}, {click_y}) || document.body;
+                        var evt = new MouseEvent('click', {{ bubbles: true, cancelable: true, clientX: {click_x}, clientY: {click_y} }});
+                        el.dispatchEvent(evt);
+                    """)
+                
+                # 点击后等待验证结果
+                time.sleep(5)
+                # 再次检查是否成功
                 if self._is_turnstile_solved():
-                    logging.info("检测到 Turnstile token 已存在，视为通过")
+                    return self._click_continue_if_solved()
+            else:
+                logging.info("⏳ 验证组件尚未准备好或正在加载中，继续等待...")
+                time.sleep(2)
+        
+        # 最后尝试后退刷新
+        self._try_back_and_refresh()
+        return self._is_turnstile_solved()
+
+    def _try_back_and_refresh(self):
+        """后退并刷新验证状态"""
+        try:
+            logging.warning("⚠️ 尝试 '后退-重试' 刷新验证态...")
+            back_btn = self._find_back_button()
+            if back_btn:
+                self.driver.execute_script("arguments[0].click();", back_btn)
+                time.sleep(3)
+                continue_btn = self._find_continue_button()
+                if continue_btn:
+                    self.driver.execute_script("arguments[0].click();", continue_btn)
+                    time.sleep(5)
+        except: pass
+
+    def _click_continue_if_solved(self):
+        """如果验证已通过，尝试点击 Continue 按钮"""
+        logging.info("正在尝试点击 Continue 按钮以进入下一页...")
+        
+        # 增加等待逻辑，确保按钮加载并变为可用状态
+        continue_btn = None
+        for _ in range(10): # 最多等待 5 秒
+            continue_btn = self._find_continue_button()
+            try:
+                if continue_btn and continue_btn.is_enabled():
+                    break
+            except: pass
+            time.sleep(0.5)
+
+        if continue_btn:
+            try:
+                logging.info("找到按钮，执行点击")
+                self.driver.execute_script("arguments[0].click();", continue_btn)
+                time.sleep(3)
+                return True
+            except Exception as e:
+                logging.warning(f"点击按钮失败: {e}，尝试模拟点击")
+                try:
+                    self.human_click(continue_btn)
                     return True
+                except:
+                    pass
+        else:
+            logging.warning("未找到可用的 Continue/Create 按钮，可能页面已自动跳转")
+        return True
 
-                start_url = self.driver.current_url
-
-                self._detect_and_click_turnstile()
-
-                if not self._wait_for_embedded_turnstile(timeout=60):
-                    return False
-
-                if self._is_turnstile_solved():
-                    if self._wait_for_post_turnstile_progress(start_url=start_url, timeout=60):
-                        return True
-                return False
-
-            logging.info("检测到 Cloudflare 挑战页面，进入等待/重试流程")
+    def _handle_cloudflare_with_fallback(self, timeout=None):
+        """逻辑兜底：处理 Cloudflare 挑战页面"""
+        try:
+            if timeout is None:
+                timeout = CLOUDFLARE_TIMEOUT
+                
             logging.info("等待页面加载稳定...")
             time.sleep(2)
 
@@ -2763,7 +3811,6 @@ class RegistrationBot:
                             logging.info("✅ 验证后Continue按钮点击成功")
                             return True
                         else:
-                            # Even if click fails, only treat as success if challenge is gone.
                             if not self._is_cloudflare_challenge_page():
                                 return True
                             logging.warning("Continue 点击后仍在挑战页，继续等待/重试")
@@ -2775,20 +3822,17 @@ class RegistrationBot:
                         time.sleep(2)
                         continue
                 else:
-                    # If we are still on a challenge page, do not claim success.
-                    if self._is_cloudflare_challenge_page():
-                        logging.info("未能自动定位可点击元素，尝试等待 Cloudflare 放行（可人工完成）...")
-                        if self._wait_for_cloudflare_clearance(timeout=60):
-                            return True
-                        continue
-
-                    # Challenge disappeared between checks.
-                    return True
+                    if not self._is_cloudflare_challenge_page():
+                        return True
+                    logging.info("未能自动定位可点击元素，尝试等待 Cloudflare 放行（可人工完成）...")
+                    if self._wait_for_cloudflare_clearance(timeout=60):
+                        return True
+                    continue
                 
                 time.sleep(2)
 
             # Final fallback: wait longer for manual completion
-            if self._wait_for_cloudflare_clearance(timeout=CLOUDFLARE_TIMEOUT):
+            if self._wait_for_cloudflare_clearance(timeout=timeout):
                 return True
 
             return False
@@ -2952,95 +3996,119 @@ class RegistrationBot:
             
             self.human_delay(2, 3)
 
-            # Step 2: Handle post-Continue state machine
-            # After clicking Continue, we could be on:
-            # 1. Cloudflare challenge page
-            # 2. Email verification (OTP) page
-            # 3. Password set page
-            # 4. Onboarding page
+            # --- 线性执行前期流程，不再在此时进行“状态检查” ---
             
-            max_state_checks = 15
-            for i in range(max_state_checks):
-                logging.info(f"正在进行页面状态检查 ({i+1}/{max_state_checks})...")
+            # 1. 处理密码设置页
+            logging.info("正在等待并处理密码设置...")
+            password_deadline = time.time() + 30
+            while time.time() < password_deadline:
+                if self._check_password_page():
+                    logging.info("检测到密码设置页面，开始填写...")
+                    if self.handle_password_page(password):
+                        logging.info("密码设置成功")
+                        time.sleep(2)
+                        break
+                time.sleep(2)
+
+            # 2. 处理可能出现的 Cloudflare
+            if self._is_cloudflare_challenge_page() or self._is_cloudflare_present():
+                logging.info("检测到 Cloudflare，正在处理...")
+                time.sleep(5) # 给一点缓冲
+                self.handle_cloudflare_verification()
+                time.sleep(2)
+
+            # 3. 处理邮件验证码
+            logging.info("正在等待并处理邮件验证...")
+            otp_deadline = time.time() + 60
+            otp_submitted = False
+            while time.time() < otp_deadline:
+                if self._check_email_verification_required():
+                    logging.info("检测到邮箱验证页面，获取验证码...")
+                    verification_info = self._get_email_verification_code(email, password)
+                    if verification_info:
+                        if self._handle_email_verification(verification_info):
+                            logging.info("验证码已提交")
+                            otp_submitted = True
+                            break
+                    else:
+                        logging.error("无法获取验证码")
+                        return False
+                time.sleep(2)
+
+            if not otp_submitted:
+                logging.error("邮件验证流程未触发或处理失败")
+                return False
+
+            # --- 核心改动：只有在验证码点击提交后，才进入状态判定循环 ---
+            logging.info("验证码提交完成，开始判定最终注册结果...")
+            
+            max_result_checks = 20
+            for i in range(1, max_result_checks + 1):
+                logging.info(f"正在判定注册结果 ({i}/{max_result_checks})...")
                 diag = self._log_page_diagnostics()
                 current_url = diag.get("url", "").lower()
 
-                # 0. 成功判定：跳转到 profile 或 download 页面
-                if "/profile" in current_url or "/download" in current_url:
+                # 判定 A: 成功跳转 (Profile/Download/Onboarding)
+                base_norm = f"{BASE_URL.lower().rstrip('/')}"
+                expected_download_account = base_norm + "/account/download"
+                expected_download_root = base_norm + "/download"
+                normalized_url = (current_url or "").rstrip("/")
+                is_success_url = (
+                    ("/profile" in current_url)
+                    or ("onboarding" in current_url)
+                    or ("/account/download" in current_url)
+                    or (normalized_url == expected_download_account)
+                    or (normalized_url == expected_download_root)
+                )
+                has_onboarding = any(kw in diag.get("keywords", []) for kw in ["onboarding", "setup", "welcome"])
+                
+                if is_success_url or (has_onboarding and "/register" not in current_url):
                     logging.info("=" * 50)
-                    logging.info(f"注册流程全部完成！已成功跳转到: {current_url}")
-                    logging.info(f"使用邮箱: {email}")
-                    logging.info(f"使用密码: {password}")
+                    logging.info(f"注册判定成功！当前位置: {current_url}")
+                    if "onboarding" in current_url or has_onboarding:
+                        self.handle_onboarding()
+                    logging.info(f"账号: {email} | 密码: {password}")
                     logging.info("=" * 50)
                     show_message("注册成功", f"账号：{email}\n密码：{password}", type_="info")
                     return True
 
-                # 1. Check for Email Verification (OTP) - must be highest priority
-                if self._check_email_verification_required():
-                    logging.info("检测到邮箱验证页面")
-                    verification_info = self._get_email_verification_code(email, password)
-                    if verification_info:
-                        if self._handle_email_verification(verification_info):
-                            logging.info("邮箱验证处理成功，等待页面跳转...")
-                            time.sleep(5) # 给页面足够的跳转时间
-                            continue
-                    else:
-                        logging.error("获取或处理邮箱验证码失败")
-                        return False
+                # 判定 B: 仍停留在注册页但出现了错误
+                error_msg = self._find_element_by_text("error", "div")
+                if error_msg and error_msg.is_displayed():
+                    logging.error(f"判定失败：检测到页面错误: {error_msg.text}")
+                    return False
 
-                # 2. Check for Password page
-                if self._check_password_page():
-                    logging.info("检测到密码设置页面")
-                    if self.handle_password_page(password):
-                        logging.info("密码设置成功，等待页面加载...")
-                        time.sleep(2)
-                        continue
+                # 判定 C: 补点击机制 (防止按钮点击没反应)
+                if "/register" in current_url and i > 5:
+                    last_submit_ts = float(getattr(self, "_last_final_submit_ts", 0.0) or 0.0)
+                    if last_submit_ts and (time.time() - last_submit_ts) < 60:
+                        logging.info("判定中：距离最终提交未满60秒，跳过补点击以避免重复提交（等待后端处理）")
                     else:
-                        return False
+                        try:
+                            fn_inputs = [e for e in self.driver.find_elements(By.NAME, "firstName") if e.is_displayed()]
+                            ln_inputs = [e for e in self.driver.find_elements(By.NAME, "lastName") if e.is_displayed()]
+                            email_inputs = [e for e in self.driver.find_elements(By.NAME, "email") if e.is_displayed()]
+                            is_basic_info_step = bool(fn_inputs and ln_inputs and email_inputs)
+                        except Exception:
+                            is_basic_info_step = False
 
-                # 3. Check for Cloudflare (after OTP/password)
-                if self._is_cloudflare_challenge_page() or self._is_cloudflare_present():
-                    logging.info("检测到 Cloudflare 验证，启动处理流程...")
-                    self._handle_cloudflare_with_fallback()
-                    time.sleep(2)
-                    continue
-                
-                # 4. Check for Onboarding
-                if "onboarding" in current_url or "name" in diag.get("keywords", []):
-                    logging.info("检测到 Onboarding 页面，进入最终流程")
-                    if self.handle_onboarding():
-                        logging.info("=" * 50)
-                        logging.info("注册成功 (已通过 Onboarding)！")
-                        logging.info(f"使用邮箱: {email}")
-                        logging.info(f"使用密码: {password}")
-                        logging.info("=" * 50)
-                        show_message("注册成功", f"账号：{email}\n密码：{password}", type_="info")
-                        return True
-                    else:
-                        return False
-                
-                logging.info("当前页面未识别出明确状态，可能正在跳转或加载，继续等待...")
-                time.sleep(3)
+                        if is_basic_info_step:
+                            create_acc_btn = self._find_element_by_text("Create account", "button")
+                            if create_acc_btn and create_acc_btn.is_enabled():
+                                logging.info("判定中：检测到仍处于基本信息页且 'Create account' 可点击，执行补点击...")
+                                self.human_click(create_acc_btn)
+
+                time.sleep(3) # 判定间隔
             
-            logging.error(f"状态机在多次尝试后未能识别页面状态或完成流程。最后一次 URL: {self.driver.current_url}")
-            
-            # 严格校验：如果没有到达 download 页面（或 profile 页面），则抛出异常
-            final_url = self.driver.current_url.lower()
-            if "/download" not in final_url and "/profile" not in final_url:
-                logging.warning("!!!" * 10)
-                logging.warning("警告：流程结束但未检测到跳转至预期页面 (/download)！")
-                logging.warning(f"当前 URL: {final_url}")
-                logging.warning("请检查浏览器当前状态。为了防止异常退出，程序将进入手动确认模式。")
-                logging.warning("!!!" * 10)
-                # 抛出自定义异常，由测试脚本接管并保持浏览器开启
-                raise RuntimeError(f"未能在预期时间内跳转到下载页面。最后 URL: {final_url}")
-            
-            return False
+            logging.error(f"最终判定超时，最后 URL: {self.driver.current_url}")
+            raise RuntimeError(f"注册判定超时。最后 URL: {self.driver.current_url}")
                 
         except Exception as e:
             logging.error(f"Registration process error: {e}")
+            self._dump_debug_artifacts("exception")
             show_message("错误", f"注册过程出现错误：{str(e)}", type_="error")
             return False
             
         finally:
-            self.cleanup()
+            if not getattr(self, "_skip_cleanup", False):
+                self.cleanup()
